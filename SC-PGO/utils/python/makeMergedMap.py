@@ -25,14 +25,14 @@ color_table_len = color_table.shape[0]
 # User only consider this block
 ##########################
 
-data_dir = "/home/user/Documents/catkin2021/catkin_fastlio2/data/" # should end with / 
-scan_idx_range_to_stack = [0, 200] # if you want a whole map, use [0, len(scan_files)]
+data_dir = "/workspace/catkin_ws_lioslam/src/FAST_LIO_SLAM/SC-PGO/Results/" # should end with /
+scan_idx_range_to_stack = [0, -1] # -1 means use all scans (resolved after listing files)
 node_skip = 1
 
-num_points_in_a_scan = 150000 # for reservation (save faster) // e.g., use 150000 for 128 ray lidars, 100000 for 64 ray lidars, 30000 for 16 ray lidars, if error occured, use the larger value.
+num_points_in_a_scan = 40000 # RS-M1 keyframes are ~30k pts; raise if reservation overflows
 
-is_live_vis = False # recommend to use false 
-is_o3d_vis = True
+is_live_vis = False # recommend to use false
+is_o3d_vis = False # set True only if open3d GUI is available
 intensity_color_max = 200
 
 is_near_removal = True
@@ -43,7 +43,8 @@ thres_near_removal = 2 # meter (to remove platform-myself structure ghost points
 
 #
 scan_dir = data_dir + "Scans"
-scan_files = os.listdir(scan_dir) 
+scan_files = os.listdir(scan_dir)
+scan_files = [f for f in scan_files if f.endswith(".pcd")]
 scan_files.sort()
 
 poses = []
@@ -56,10 +57,14 @@ while True:
     poses.append(pose_SE3)
 f.close()
 
+if scan_idx_range_to_stack[1] < 0:
+    scan_idx_range_to_stack[1] = len(scan_files)
 
 #
 assert (scan_idx_range_to_stack[1] > scan_idx_range_to_stack[0])
-print("Merging scans from", scan_idx_range_to_stack[0], "to", scan_idx_range_to_stack[1])
+assert len(poses) >= scan_idx_range_to_stack[1], "poses shorter than requested scan range"
+print("Merging scans from", scan_idx_range_to_stack[0], "to", scan_idx_range_to_stack[1],
+      "(total files:", len(scan_files), ", poses:", len(poses), ")")
 
 
 #

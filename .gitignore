@@ -6,4 +6,6 @@ FAST-LIO/Log/*.pdf
 .vscode/c_cpp_properties.json
 .vscode/settings.json
 PCD/*.pcd
+SC-PGO/Results/
+SC-PGO/Results_bigloop_baseline/
 *.pyc

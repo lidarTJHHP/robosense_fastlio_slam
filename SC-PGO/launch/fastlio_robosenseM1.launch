@@ -1,0 +1,33 @@
+<launch>
+    <!-- SC-PGO backend for RoboSense M1 + Fast-LIO frontend (cross-workspace Option B).
+         Remaps match fastlio_ouster64.launch; params tuned for M1 narrow FOV. -->
+
+    <param name="scan_line" type="int" value="5" />
+    <param name="minimum_range" type="double" value="0.5"/>
+    <param name="mapping_line_resolution" type="double" value="0.4"/>
+    <param name="mapping_plane_resolution" type="double" value="0.8"/>
+    <param name="mapviz_filter_size" type="double" value="0.05"/>
+
+    <!-- SC-A-LOAM: big_loop experiment — sparser keyframes, tighter SC candidates -->
+    <param name="keyframe_meter_gap" type="double" value="1.5"/>
+
+    <!-- Scan Context: M1 narrow FOV; reduce false loops on long straight segments -->
+    <param name="sc_dist_thres" type="double" value="0.25"/>
+    <param name="sc_max_radius" type="double" value="60.0"/>
+
+    <param name="lidar_type" type="string" value="RS-M1"/>
+
+    <!-- input from Fast-LIO (robosense_fast_lio already publishes these) -->
+    <remap from="/aft_mapped_to_init" to="/Odometry"/>
+    <remap from="/velodyne_cloud_registered_local" to="/cloud_registered_body"/>
+    <remap from="/cloud_for_scancontext" to="/cloud_registered_lidar"/>
+
+    <param name="save_directory" type="string" value="$(find aloam_velodyne)/Results/"/>
+
+    <node pkg="aloam_velodyne" type="alaserPGO" name="alaserPGO" output="screen" />
+
+    <arg name="rvizscpgo" default="true" />
+    <group if="$(arg rvizscpgo)">
+        <node launch-prefix="nice" pkg="rviz" type="rviz" name="rvizscpgo" args="-d $(find aloam_velodyne)/rviz_cfg/aloam_velodyne.rviz" />
+    </group>
+</launch>
