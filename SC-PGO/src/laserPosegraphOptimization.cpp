@@ -74,6 +74,7 @@ Pose6D odom_pose_curr {0.0, 0.0, 0.0, 0.0, 0.0, 0.0}; // init pose is zero
 
 std::queue<nav_msgs::Odometry::ConstPtr> odometryBuf;
 std::queue<sensor_msgs::PointCloud2ConstPtr> fullResBuf;
+std::queue<sensor_msgs::PointCloud2ConstPtr> scCloudBuf; // lidar-frame cloud for Scan Context
 std::queue<sensor_msgs::NavSatFix::ConstPtr> gpsBuf;
 std::queue<std::pair<int, int> > scLoopICPBuf;
 
@@ -201,6 +202,13 @@ void laserCloudFullResHandler(const sensor_msgs::PointCloud2ConstPtr &_laserClou
 	fullResBuf.push(_laserCloudFullRes);
 	mBuf.unlock();
 } // laserCloudFullResHandler
+
+void laserCloudForScancontextHandler(const sensor_msgs::PointCloud2ConstPtr &_laserCloudForSC)
+{
+	mBuf.lock();
+	scCloudBuf.push(_laserCloudForSC);
+	mBuf.unlock();
+} // laserCloudForScancontextHandler
 
 void gpsHandler(const sensor_msgs::NavSatFix::ConstPtr &_gps)
 {
@@ -481,7 +489,7 @@ void process_pg()
 {
     while(1)
     {
-		while ( !odometryBuf.empty() && !fullResBuf.empty() )
+		while ( !odometryBuf.empty() && !fullResBuf.empty() && !scCloudBuf.empty() )
         {
             //
             // pop and check keyframe is or not  
@@ -489,10 +497,21 @@ void process_pg()
 			mBuf.lock();       
             while (!odometryBuf.empty() && odometryBuf.front()->header.stamp.toSec() < fullResBuf.front()->header.stamp.toSec())
                 odometryBuf.pop();
-            if (odometryBuf.empty())
+            while (!scCloudBuf.empty() && scCloudBuf.front()->header.stamp.toSec() < fullResBuf.front()->header.stamp.toSec())
+                scCloudBuf.pop();
+            if (odometryBuf.empty() || scCloudBuf.empty())
             {
                 mBuf.unlock();
                 break;
+            }
+
+            // Drop body cloud if odom/sc are still behind (should be rare; stamps usually identical)
+            if (odometryBuf.front()->header.stamp.toSec() > fullResBuf.front()->header.stamp.toSec() ||
+                scCloudBuf.front()->header.stamp.toSec() > fullResBuf.front()->header.stamp.toSec())
+            {
+                fullResBuf.pop();
+                mBuf.unlock();
+                continue;
             }
 
             // Time equal check
@@ -500,10 +519,16 @@ void process_pg()
             timeLaser = fullResBuf.front()->header.stamp.toSec();
             // TODO
 
+            // Body-frame cloud: used for ICP / map / saved keyframe PCD (matches /Odometry = body pose)
             laserCloudFullRes->clear();
             pcl::PointCloud<PointType>::Ptr thisKeyFrame(new pcl::PointCloud<PointType>());
             pcl::fromROSMsg(*fullResBuf.front(), *thisKeyFrame);
             fullResBuf.pop();
+
+            // Lidar-frame cloud: used only for Scan Context descriptors
+            pcl::PointCloud<PointType>::Ptr thisKeyFrameSC(new pcl::PointCloud<PointType>());
+            pcl::fromROSMsg(*scCloudBuf.front(), *thisKeyFrameSC);
+            scCloudBuf.pop();
 
             Pose6D pose_curr = getOdom(odometryBuf.front());
             odometryBuf.pop();
@@ -560,13 +585,17 @@ void process_pg()
             downSizeFilterScancontext.setInputCloud(thisKeyFrame);
             downSizeFilterScancontext.filter(*thisKeyFrameDS);
 
+            pcl::PointCloud<PointType>::Ptr thisKeyFrameSCDS(new pcl::PointCloud<PointType>());
+            downSizeFilterScancontext.setInputCloud(thisKeyFrameSC);
+            downSizeFilterScancontext.filter(*thisKeyFrameSCDS);
+
             mKF.lock(); 
             keyframeLaserClouds.push_back(thisKeyFrameDS);
             keyframePoses.push_back(pose_curr);
             keyframePosesUpdated.push_back(pose_curr); // init
             keyframeTimes.push_back(timeLaserOdometry);
 
-            scManager.makeAndSaveScancontextAndKeys(*thisKeyFrameDS);
+            scManager.makeAndSaveScancontextAndKeys(*thisKeyFrameSCDS);
 
             laserCloudMapPGORedraw = true;
             mKF.unlock(); 
@@ -806,6 +835,7 @@ int main(int argc, char **argv)
     downSizeFilterMapPGO.setLeafSize(mapVizFilterSize, mapVizFilterSize, mapVizFilterSize);
 
 	ros::Subscriber subLaserCloudFullRes = nh.subscribe<sensor_msgs::PointCloud2>("/velodyne_cloud_registered_local", 100, laserCloudFullResHandler);
+	ros::Subscriber subLaserCloudForSC = nh.subscribe<sensor_msgs::PointCloud2>("/cloud_for_scancontext", 100, laserCloudForScancontextHandler);
 	ros::Subscriber subLaserOdometry = nh.subscribe<nav_msgs::Odometry>("/aft_mapped_to_init", 100, laserOdometryHandler);
 	ros::Subscriber subGPS = nh.subscribe<sensor_msgs::NavSatFix>("/gps/fix", 100, gpsHandler);
 
