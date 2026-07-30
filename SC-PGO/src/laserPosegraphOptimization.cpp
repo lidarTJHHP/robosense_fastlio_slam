@@ -7,6 +7,8 @@
 #include <iostream>
 #include <string>
 #include <optional>
+#include <limits>
+#include <utility>
 
 #include <pcl/point_cloud.h>
 #include <pcl/point_types.h>
@@ -133,7 +135,10 @@ ros::Publisher pubOdomRepubVerifier;
 std::string save_directory;
 std::string pgKITTIformat, pgScansDirectory;
 std::string odomKITTIformat;
+std::string loopPairsPath;       // ICP-accepted loops (for NDT eval)
+std::string loopCandidatesPath;  // SC-detected candidates (before ICP)
 std::fstream pgTimeSaveStream;
+std::mutex mtxLoopSave;
 
 std::string padZeros(int val, int num_digits = 6) {
   std::ostringstream out;
@@ -145,6 +150,52 @@ gtsam::Pose3 Pose6DtoGTSAMPose3(const Pose6D& p)
 {
     return gtsam::Pose3( gtsam::Rot3::RzRyRx(p.roll, p.pitch, p.yaw), gtsam::Point3(p.x, p.y, p.z) );
 } // Pose6DtoGTSAMPose3
+
+void appendLoopCandidate(int prev_idx, int curr_idx, float yaw_diff_rad)
+{
+    double t_prev = 0.0, t_curr = 0.0;
+    mKF.lock();
+    if (prev_idx >= 0 && prev_idx < int(keyframeTimes.size()))
+        t_prev = keyframeTimes[prev_idx];
+    if (curr_idx >= 0 && curr_idx < int(keyframeTimes.size()))
+        t_curr = keyframeTimes[curr_idx];
+    mKF.unlock();
+
+    std::lock_guard<std::mutex> lk(mtxLoopSave);
+    std::fstream fs(loopCandidatesPath, std::fstream::out | std::fstream::app);
+    fs.precision(std::numeric_limits<double>::max_digits10);
+    fs << prev_idx << " " << curr_idx << " " << yaw_diff_rad << " "
+       << t_prev << " " << t_curr << std::endl;
+}
+
+void appendLoopPair(bool accepted, int prev_idx, int curr_idx, double fitness,
+                    const gtsam::Pose3 *relative_pose)
+{
+    double t_prev = 0.0, t_curr = 0.0;
+    mKF.lock();
+    if (prev_idx >= 0 && prev_idx < int(keyframeTimes.size()))
+        t_prev = keyframeTimes[prev_idx];
+    if (curr_idx >= 0 && curr_idx < int(keyframeTimes.size()))
+        t_curr = keyframeTimes[curr_idx];
+    mKF.unlock();
+
+    double dx = 0, dy = 0, dz = 0, droll = 0, dpitch = 0, dyaw = 0;
+    if (relative_pose) {
+        auto t = relative_pose->translation();
+        dx = t.x(); dy = t.y(); dz = t.z();
+        auto ypr = relative_pose->rotation().ypr(); // yaw, pitch, roll
+        dyaw = ypr(0); dpitch = ypr(1); droll = ypr(2);
+    }
+
+    std::lock_guard<std::mutex> lk(mtxLoopSave);
+    std::fstream fs(loopPairsPath, std::fstream::out | std::fstream::app);
+    fs.precision(std::numeric_limits<double>::max_digits10);
+    fs << (accepted ? "accepted" : "rejected") << " "
+       << prev_idx << " " << curr_idx << " " << fitness << " "
+       << t_prev << " " << t_curr << " "
+       << dx << " " << dy << " " << dz << " "
+       << droll << " " << dpitch << " " << dyaw << std::endl;
+}
 
 void saveOdometryVerticesKITTIformat(std::string _filename)
 {
@@ -432,8 +483,16 @@ void loopFindNearKeyframesCloud( pcl::PointCloud<PointType>::Ptr& nearKeyframes,
 } // loopFindNearKeyframesCloud
 
 
-std::optional<gtsam::Pose3> doICPVirtualRelative( int _loop_kf_idx, int _curr_kf_idx )
+struct LoopICPResult {
+    bool accepted = false;
+    double fitness = -1.0;
+    gtsam::Pose3 relative_pose;
+};
+
+LoopICPResult doICPVirtualRelative( int _loop_kf_idx, int _curr_kf_idx )
 {
+    LoopICPResult result;
+
     // parse pointclouds
     int historyKeyframeSearchNum = 25; // enough. ex. [-25, 25] covers submap length of 50x1 = 50m if every kf gap is 1m
     pcl::PointCloud<PointType>::Ptr cureKeyframeCloud(new pcl::PointCloud<PointType>());
@@ -467,11 +526,13 @@ std::optional<gtsam::Pose3> doICPVirtualRelative( int _loop_kf_idx, int _curr_kf
     icp.align(*unused_result);
  
     float loopFitnessScoreThreshold = 0.3; // user parameter but fixed low value is safe. 
-    if (icp.hasConverged() == false || icp.getFitnessScore() > loopFitnessScoreThreshold) {
-        std::cout << "[SC loop] ICP fitness test failed (" << icp.getFitnessScore() << " > " << loopFitnessScoreThreshold << "). Reject this SC loop." << std::endl;
-        return std::nullopt;
+    result.fitness = icp.getFitnessScore();
+    if (icp.hasConverged() == false || result.fitness > loopFitnessScoreThreshold) {
+        std::cout << "[SC loop] ICP fitness test failed (" << result.fitness << " > " << loopFitnessScoreThreshold << "). Reject this SC loop." << std::endl;
+        result.accepted = false;
+        return result;
     } else {
-        std::cout << "[SC loop] ICP fitness test passed (" << icp.getFitnessScore() << " < " << loopFitnessScoreThreshold << "). Add this SC loop." << std::endl;
+        std::cout << "[SC loop] ICP fitness test passed (" << result.fitness << " < " << loopFitnessScoreThreshold << "). Add this SC loop." << std::endl;
     }
 
     // Get pose transformation
@@ -482,7 +543,9 @@ std::optional<gtsam::Pose3> doICPVirtualRelative( int _loop_kf_idx, int _curr_kf
     gtsam::Pose3 poseFrom = Pose3(Rot3::RzRyRx(roll, pitch, yaw), Point3(x, y, z));
     gtsam::Pose3 poseTo = Pose3(Rot3::RzRyRx(0.0, 0.0, 0.0), Point3(0.0, 0.0, 0.0));
 
-    return poseFrom.between(poseTo);
+    result.accepted = true;
+    result.relative_pose = poseFrom.between(poseTo);
+    return result;
 } // doICPVirtualRelative
 
 void process_pg()
@@ -674,6 +737,7 @@ void performSCLoopClosure(void)
         const int prev_node_idx = SCclosestHistoryFrameID;
         const int curr_node_idx = keyframePoses.size() - 1; // because cpp starts 0 and ends n-1
         cout << "Loop detected! - between " << prev_node_idx << " and " << curr_node_idx << "" << endl;
+        appendLoopCandidate(prev_node_idx, curr_node_idx, detectResult.second);
 
         mBuf.lock();
         scLoopICPBuf.push(std::pair<int, int>(prev_node_idx, curr_node_idx));
@@ -711,14 +775,16 @@ void process_icp(void)
 
             const int prev_node_idx = loop_idx_pair.first;
             const int curr_node_idx = loop_idx_pair.second;
-            auto relative_pose_optional = doICPVirtualRelative(prev_node_idx, curr_node_idx);
-            if(relative_pose_optional) {
-                gtsam::Pose3 relative_pose = relative_pose_optional.value();
+            LoopICPResult icp_result = doICPVirtualRelative(prev_node_idx, curr_node_idx);
+            if(icp_result.accepted) {
+                appendLoopPair(true, prev_node_idx, curr_node_idx, icp_result.fitness, &icp_result.relative_pose);
                 mtxPosegraph.lock();
-                gtSAMgraph.add(gtsam::BetweenFactor<gtsam::Pose3>(prev_node_idx, curr_node_idx, relative_pose, robustLoopNoise));
+                gtSAMgraph.add(gtsam::BetweenFactor<gtsam::Pose3>(prev_node_idx, curr_node_idx, icp_result.relative_pose, robustLoopNoise));
                 // runISAM2opt();
                 mtxPosegraph.unlock();
-            } 
+            } else {
+                appendLoopPair(false, prev_node_idx, curr_node_idx, icp_result.fitness, nullptr);
+            }
         }
 
         // wait (must required for running the while loop)
@@ -804,11 +870,27 @@ int main(int argc, char **argv)
 	nh.param<std::string>("save_directory", save_directory, "/"); // pose assignment every k m move 
     pgKITTIformat = save_directory + "optimized_poses.txt";
     odomKITTIformat = save_directory + "odom_poses.txt";
+    loopPairsPath = save_directory + "loop_pairs.txt";
+    loopCandidatesPath = save_directory + "loop_candidates.txt";
     pgTimeSaveStream = std::fstream(save_directory + "times.txt", std::fstream::out); 
     pgTimeSaveStream.precision(std::numeric_limits<double>::max_digits10);
     pgScansDirectory = save_directory + "Scans/";
     auto unused = system((std::string("exec rm -r ") + pgScansDirectory).c_str());
     unused = system((std::string("mkdir -p ") + pgScansDirectory).c_str());
+
+    // overwrite loop logs each run (same policy as times.txt / Scans/)
+    {
+        std::fstream fs(loopPairsPath, std::fstream::out);
+        fs << "# status prev_kf curr_kf fitness t_prev t_curr dx dy dz droll dpitch dyaw\n";
+        fs << "# status=accepted|rejected; relative pose only valid when accepted\n";
+    }
+    {
+        std::fstream fs(loopCandidatesPath, std::fstream::out);
+        fs << "# prev_kf curr_kf yaw_diff_rad t_prev t_curr\n";
+        fs << "# SC-detected candidates before ICP verification\n";
+    }
+    ROS_INFO_STREAM("Loop pairs will be saved to: " << loopPairsPath);
+    ROS_INFO_STREAM("Loop candidates will be saved to: " << loopCandidatesPath);
 
 	nh.param<double>("keyframe_meter_gap", keyframeMeterGap, 2.0); // pose assignment every k m move 
 	nh.param<double>("keyframe_deg_gap", keyframeDegGap, 10.0); // pose assignment every k deg rot 
